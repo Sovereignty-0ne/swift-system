@@ -4,6 +4,7 @@
 import XCTest
 import CSystem // for eventfd and csystem_io_uring_setup
 import CSystemIOUring
+import Dispatch // for the delayed writer in testBlockingConsumeCompletionsCountsAlreadyConsumed
 #if canImport(Glibc)
 import Glibc // for errno
 #elseif canImport(Musl)
@@ -29,17 +30,12 @@ let uringEnabled: Bool = {
 let failureMessage = "Runtime environment does not support IORing."
 
 func isUringEnabled() throws -> Bool {
-    // Even if the kernel supports io_uring, the SystemPackage build may have
-    // been compiled against older kernel headers that lack features it needs
-    // (gated on IORING_TIMEOUT_BOOTTIME in io_uring.h); in that configuration
-    // IORing.init throws ENOTSUP. Treat that as disabled so tests skip cleanly
-    // instead of failing.
+    // io_uring is unavailable, too old, or disabled.
     do throws(Errno) {
         _ = try IORing(queueDepth: 1, flags: [])
     } catch {
         switch error {
-        case .notSupported, .noFunction, .invalidArgument,
-             .notPermitted, .permissionDenied:
+        case .noFunction, .invalidArgument, .notPermitted, .permissionDenied:
             return false
         default:
             throw error
@@ -61,7 +57,7 @@ func isUringEnabled() throws -> Bool {
     //   - ENOSYS  -> syscall doesn't exist (Linux < 5.1) -> disabled.
     //   - EPERM or EACCES -> treat as disabled
     //   - propagate any other error.
-    var params = io_uring_params()
+    var params = swift_io_uring_params()
     let raw = csystem_io_uring_setup(1, &params)
     if raw < 0 {
         let err = Errno(rawValue: errno)
@@ -98,6 +94,17 @@ final class IORingTests: XCTestCase {
         XCTAssertEqual(completion.result, 0)
     }
 
+    func testOperationProbe() throws {
+        try XCTSkipIf(!uringEnabled, failureMessage)
+        let ring = try IORing(queueDepth: 1)
+        try XCTSkipIf(
+            !ring._supportsOperation(SWIFT_IORING_OP_NOP),
+            "Kernel < 5.6: probing operations is unsupported."
+        )
+        XCTAssertTrue(try ring._supportsOperation(SWIFT_IORING_OP_READ))
+        XCTAssertFalse(try ring._supportsOperation(swift_io_uring_op(rawValue: 255)))
+    }
+
     func makeHelloWorldFile() throws -> (dir: FileDescriptor, file: FilePath) {
         mkdir("/tmp/IORingTests/", 0o777)
         let path: FilePath = "/tmp/IORingTests/test.txt"
@@ -121,7 +128,14 @@ final class IORingTests: XCTestCase {
 
     func setupTestRing(depth: Int, fileSlots: Int, buffers: [UnsafeMutableRawBufferPointer]) throws -> IORing {
         var ring: IORing = try IORing(queueDepth: UInt32(depth))
-        _ = try ring.registerFileSlots(count: 1)
+        do {
+            _ = try ring.registerFileSlots(count: 1)
+        } catch {
+            if error == .notSupported {
+                throw XCTSkip("Kernel < 5.15: file slots are unsupported.")
+            }
+            throw error
+        }
         _ = try ring.registerBuffers(buffers)
         return ring
     }
@@ -179,7 +193,7 @@ final class IORingTests: XCTestCase {
         _ = try ring.blockingConsumeCompletion() //read
         _ = try eventFD.read(into: efdBuf)
         _ = try ring.blockingConsumeCompletion() //close
-        let result = String(cString: rawBuffer.assumingMemoryBound(to: CChar.self).baseAddress!)
+        let result = String(decoding: rawBuffer, as: UTF8.self)
         XCTAssertEqual(result, "Hello, World!")
 
         //Part 2: delete that file, then use the ring to write out a new one
@@ -203,7 +217,7 @@ final class IORingTests: XCTestCase {
         let nonRingFD = try FileDescriptor.open(path, .readOnly)
         let bytesRead = try nonRingFD.read(into: rawBuffer)
         XCTAssert(bytesRead == 13)
-        let result2 = String(cString: rawBuffer.assumingMemoryBound(to: CChar.self).baseAddress!)
+        let result2 = String(decoding: rawBuffer, as: UTF8.self)
         XCTAssertEqual(result2, "Hello, World!")
         try cleanUpHelloWorldFile(parent)
         efdBuf.deallocate()
@@ -278,7 +292,7 @@ final class IORingTests: XCTestCase {
         _ = try ring.blockingConsumeCompletion() // read
         _ = try ring.blockingConsumeCompletion() // close
 
-        let result = String(cString: rawBuffer.assumingMemoryBound(to: CChar.self).baseAddress!)
+        let result = String(decoding: rawBuffer, as: UTF8.self)
         XCTAssertEqual(result, "Hello, World!")
 
         try cleanUpHelloWorldFile(parent)
@@ -604,6 +618,102 @@ final class IORingTests: XCTestCase {
         }
     }
 
+    // Collects completions until `count` have arrived or a second passes.
+    func collectCompletions(_ ring: borrowing IORing, count: Int) -> [UInt64: Int32] {
+        var results: [UInt64: Int32] = [:]
+        for _ in 0..<1000 where results.count < count {
+            while let completion = ring.tryConsumeCompletion() {
+                results[completion.context] = completion.result
+            }
+            if results.count < count { usleep(1000) }
+        }
+        return results
+    }
+
+    func testCancelAllWithoutKeyCancelsEveryRequest() throws {
+        try XCTSkipIf(!uringEnabled, failureMessage)
+        var ring = try IORing(queueDepth: 8)
+        let (readFD, writeFD) = try FileDescriptor.pipe()
+        defer {
+            try? readFD.close()
+            try? writeFD.close()
+        }
+        // Two polls that stay pending: nothing is written to the pipe.
+        XCTAssertTrue(ring.prepare(request: .pollAdd(readFD, events: .readable, context: 1)))
+        XCTAssertTrue(ring.prepare(request: .pollAdd(readFD, events: .readable, context: 2)))
+        try ring.submitPreparedRequests()
+        if let early = ring.tryConsumeCompletion() {
+            XCTFail("unexpected early completion, context \(early.context)")
+        }
+
+        XCTAssertTrue(try ring.submit(linkedRequests: .cancel(.all)))
+        // The cancel request posts its own completion with context 0.
+        let results = collectCompletions(ring, count: 3)
+        XCTAssertEqual(results[1], -ECANCELED, "all completions: \(results)")
+        XCTAssertEqual(results[2], -ECANCELED, "all completions: \(results)")
+        // The cancel's result is the number canceled.
+        XCTAssertGreaterThanOrEqual(results[0] ?? 0, 2, "all completions: \(results)")
+    }
+
+    // Without a key, IORING_ASYNC_CANCEL_ANY cancels every pending request, so
+    // `.first` behaves like `.all`. This pins that behaviour.
+    func testCancelFirstWithoutKeyCancelsEveryRequest() throws {
+        try XCTSkipIf(!uringEnabled, failureMessage)
+        var ring = try IORing(queueDepth: 8)
+        let (readFD, writeFD) = try FileDescriptor.pipe()
+        defer {
+            try? readFD.close()
+            try? writeFD.close()
+        }
+        XCTAssertTrue(ring.prepare(request: .pollAdd(readFD, events: .readable, context: 1)))
+        XCTAssertTrue(ring.prepare(request: .pollAdd(readFD, events: .readable, context: 2)))
+        try ring.submitPreparedRequests()
+
+        XCTAssertTrue(try ring.submit(linkedRequests: .cancel(.first)))
+        let results = collectCompletions(ring, count: 3)
+        XCTAssertEqual(results[1], -ECANCELED, "all completions: \(results)")
+        XCTAssertEqual(results[2], -ECANCELED, "all completions: \(results)")
+        XCTAssertGreaterThanOrEqual(results[0] ?? 0, 2, "all completions: \(results)")
+    }
+
+    func testCancelByRegisteredFileSlot() throws {
+        try XCTSkipIf(!uringEnabled, failureMessage)
+        var ring = try IORing(queueDepth: 8)
+        let slots = try ring.registerFileSlots(count: 1)
+
+        let dir = "/tmp/IORingCancelSlot-\(getpid())"
+        mkdir(dir, 0o700)
+        defer { rmdir(dir) }
+        let fifo = FilePath(dir).appending("fifo")
+        XCTAssertEqual(mkfifo(fifo.string, 0o600), 0)
+        defer { unlink(fifo.string) }
+        let dirFD = try FileDescriptor.open(FilePath(dir), .readOnly)
+        defer { try? dirFD.close() }
+
+        // A FIFO opened read-write never blocks the open, and a read from it
+        // stays pending until someone writes.
+        XCTAssertTrue(try ring.submit(linkedRequests:
+            .open(fifo, in: dirFD, into: slots[0], mode: .readWrite, context: 1)))
+        let opened = try ring.blockingConsumeCompletion(timeout: .seconds(1))
+        XCTAssertEqual(opened.context, 1)
+        XCTAssertEqual(opened.result, 0)
+
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 1, alignment: 1)
+        defer { buffer.deallocate() }
+        XCTAssertTrue(try ring.submit(linkedRequests: .read(slots[0], into: buffer, context: 7)))
+        if let early = ring.tryConsumeCompletion() {
+            XCTFail("unexpected early completion, context \(early.context)")
+        }
+
+        XCTAssertTrue(try ring.submit(linkedRequests: .cancel(.first, matching: slots[0])))
+        let results = collectCompletions(ring, count: 2)
+        XCTAssertEqual(results[0], 0, "cancel should find the read; all completions: \(results)")
+        XCTAssertEqual(results[7], -ECANCELED, "all completions: \(results)")
+
+        // Close the slot. A read that is still pending ends when the ring is torn down.
+        _ = try? ring.submit(linkedRequests: .close(slots[0], context: 9))
+    }
+
     func testPollHangup() throws {
         try XCTSkipIf(!uringEnabled, failureMessage)
         var ring = try IORing(queueDepth: 8)
@@ -718,6 +828,71 @@ final class IORingTests: XCTestCase {
         // Checking for the error must happen first.
         let invalidDescriptor = Int32(IORing.Request.PollEvents.invalidDescriptor.rawValue)
         XCTAssertNotEqual(completion.result & invalidDescriptor, 0)
+    }
+
+    // `minimumCount` is the total to wait for, so completions that were
+    // already in the ring count toward it.
+    func testBlockingConsumeCompletionsCountsAlreadyConsumed() throws {
+        try XCTSkipIf(!uringEnabled, failureMessage)
+        var ring = try IORing(queueDepth: 8)
+        let (readFD, writeFD) = try FileDescriptor.pipe()
+        defer {
+            try? readFD.close()
+            try? writeFD.close()
+        }
+        // The nop completes during submission. The poll completes only when
+        // the writer below sends a byte, after the nop has been consumed.
+        XCTAssertTrue(ring.prepare(request: .nop()))
+        XCTAssertTrue(ring.prepare(
+            request: .pollAdd(readFD, events: .readable, context: 2)))
+        try ring.submitPreparedRequests()
+        let writerDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) {
+            _ = try? writeFD.writeAll([1])
+            writerDone.signal()
+        }
+
+        var contexts: [UInt64] = []
+        var errors: [Errno] = []
+        let start = ContinuousClock.now
+        ring.blockingConsumeCompletions(minimumCount: 2, timeout: .seconds(3)) {
+            (completion: consuming IORing.Completion?, error, done) in
+            if let completion { contexts.append(completion.context) }
+            if let error { errors.append(error) }
+        }
+        XCTAssertEqual(errors, [], "two operations completed, so there should be no timeout")
+        XCTAssertEqual(contexts.sorted(), [0, 2])
+        // The poll completes after about 200 ms. Waiting out the 3 s timeout
+        // means the call waited for two completions on top of the nop.
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
+        // Don't let the deferred close race the delayed write.
+        writerDone.wait()
+    }
+
+    func testNopKeepsContext() throws {
+        try XCTSkipIf(!uringEnabled, failureMessage)
+        var ring = try IORing(queueDepth: 4)
+        XCTAssertTrue(try ring.submit(linkedRequests: .nop(context: 42)))
+        let completion = try ring.blockingConsumeCompletion(timeout: .seconds(1))
+        XCTAssertEqual(completion.result, 0)
+        XCTAssertEqual(completion.context, 42)
+    }
+
+    func testRegisterAgainAfterUnregister() throws {
+        try XCTSkipIf(!uringEnabled, failureMessage)
+        var ring = try IORing(queueDepth: 4)
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 16, alignment: 16)
+        defer { buffer.deallocate() }
+
+        XCTAssertEqual(try ring.registerFileSlots(count: 2).count, 2)
+        try ring.unregisterFiles()
+        XCTAssertTrue(ring.registeredFileSlots.isEmpty)
+        XCTAssertEqual(try ring.registerFileSlots(count: 3).count, 3)
+
+        XCTAssertEqual(try ring.registerBuffers(buffer).count, 1)
+        try ring.unregisterBuffers()
+        XCTAssertTrue(ring.registeredBuffers.isEmpty)
+        XCTAssertEqual(try ring.registerBuffers(buffer).count, 1)
     }
 }
 #endif // os(Linux)
